@@ -7,7 +7,9 @@
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     add_compile_options(
         -Wall -Wextra -Wpedantic
-        -Werror=implicit-function-declaration
+        # implicit-function-declaration is a C-only diagnostic; scoping it to C
+        # avoids GCC's "not valid for C++" warning on .cc/.cpp translation units.
+        $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
         -Wconversion -Wsign-conversion
         -Wno-unused-parameter
     )

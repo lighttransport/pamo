@@ -123,7 +123,7 @@ int32_t lightrt_bvh_multi_hit(const lightrt_bvh *bvh,
     int32_t count = (int32_t)n;
     if (count > max_hits) count = max_hits;
     for (int32_t i = 0; i < count; i++) {
-        out_t[i] = result.hits[i].t;
+        out_t[i] = result.hits[(size_t)i].t;
     }
     /* Insertion sort (usually few hits). */
     for (int32_t i = 1; i < count; i++) {

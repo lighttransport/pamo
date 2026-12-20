@@ -240,6 +240,8 @@ namespace cusimp_free
     int *__restrict__ collapsed_edge_idx{}; // index of collpsed edge
     int * n_edges_undo{}; // number of undo candidate 
     int * edges_undo{}; // edge index of undo candidate
+    int * n_skinny_undo{}; // collapses reverted for skinny triangles
+    int * skinny_undo_vertices{}; // their endpoints (2 per revert)
 
     int *__restrict__ vertices_undo_list{};
     int *__restrict__ tmp_vertices_undo_list{};

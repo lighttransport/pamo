@@ -40,6 +40,8 @@ public:
       cudaFree(pamo.collapsed_edge_idx);
       cudaFree(pamo.n_edges_undo);
       cudaFree(pamo.edges_undo);
+      cudaFree(pamo.n_skinny_undo);
+      cudaFree(pamo.skinny_undo_vertices);
       cudaFree(pamo.vertices_undo_list);
       cudaFree(pamo.tmp_vertices_undo_list);
       cudaFree(pamo.vertices_invalid_list);

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "cusimp_free.h"
 #include "thrust/device_ptr.h"
 #include "thrust/sort.h"
@@ -658,13 +659,18 @@ namespace cusimp_free
         float cost = Q.vTMv(v4) / (sp.edge_s * sp.edge_s);
         // The quadric and edge-length terms decide whether an edge may
         // collapse (total <= threshold). The skinny-triangle term only ranks
-        // edges that pass: it is capped at the threshold so that it cannot
-        // block a collapse on its own (with its weight of 5 it would demand
-        // an average post-collapse triangle quality above 0.8).
+        // edges that pass, so it must not block a collapse on its own (with
+        // its weight of 5 it would demand an average post-collapse triangle
+        // quality above 0.8). For a passing edge it is scaled into the
+        // headroom between the geometric cost and the threshold, which keeps
+        // costs distinct: capping them all at the threshold made them tie,
+        // and the edge-index tie-break then let almost no edge be a local
+        // minimum of its neighbourhood.
         float geometric = cost + edge_len;
+        float skinny = Q_a / (SKINNY_TRIANGLE_PENALTY * num_tri); // mean (1 - quality), in [0, 1]
         float total = geometric + Q_a / num_tri * sp.tres;
         if (geometric <= sp.tres)
-            total = min(total, sp.tres);
+            total = geometric + 0.999f * (sp.tres - geometric) * skinny;
         sp.edge_cost[edge_index] = uint32_t(clamp(total, 0.0f, COST_RANGE) / COST_RANGE * std::numeric_limits<uint32_t>::max());
     }
 
@@ -830,6 +836,14 @@ namespace cusimp_free
             }
         }
         if(is_skinny){
+            // Record the endpoints so they are treated like rolled-back
+            // vertices next call; otherwise the same cheapest edge wins,
+            // is reverted and wins again, blocking its neighbourhood.
+            {
+                int spos = atomicAdd(sp.n_skinny_undo, 1);
+                sp.skinny_undo_vertices[2 * spos] = edge.u;
+                sp.skinny_undo_vertices[2 * spos + 1] = edge.v;
+            }
             sp.pts_occ[edge.v] = 1;
             sp.points[edge.u].x = sp.original_points[edge.u].x;
             sp.points[edge.u].y = sp.original_points[edge.u].y;
@@ -1098,7 +1112,12 @@ namespace cusimp_free
         CHECK_CUDA(cudaFree(collapsed_edge_idx));
         CHECK_CUDA(cudaFree(n_edges_undo));
         CHECK_CUDA(cudaFree(edges_undo));
+        CHECK_CUDA(cudaFree(n_skinny_undo));
+        CHECK_CUDA(cudaFree(skinny_undo_vertices));
         n_collapsed = nullptr; collapsed_edge_idx = nullptr; n_edges_undo = nullptr; edges_undo = nullptr;
+        CHECK_CUDA(cudaMalloc((void **)&n_skinny_undo, sizeof(int)));
+        CHECK_CUDA(cudaMemset(n_skinny_undo, 0, sizeof(int)));
+        CHECK_CUDA(cudaMalloc((void **)&skinny_undo_vertices, 2 * (n_edges + 1) * sizeof(int)));
         CHECK_CUDA(cudaMalloc((void **)&n_collapsed, sizeof(int)));
         CHECK_CUDA(cudaMemset(n_collapsed, 0, sizeof(int)));
         CHECK_CUDA(cudaMalloc((void **)&collapsed_edge_idx, n_edges * sizeof(int)));
@@ -1150,6 +1169,21 @@ namespace cusimp_free
         cub::DeviceScan::ExclusiveSum(nullptr, temp_storage_bytes, pts_map, pts_map, n_pts + 1);
         ensure_temp_storage_size(temp_storage_bytes);
         cub::DeviceScan::ExclusiveSum(temp_storage, allocated_temp_storage_size, pts_map, pts_map, n_pts + 1);
+
+        // Append the endpoints of skinny-reverted collapses to the undo list
+        // (renumbered with the final pts_map), capped to the list's capacity.
+        int h_n_skinny = 0;
+        CHECK_CUDA(cudaMemcpy(&h_n_skinny, n_skinny_undo, sizeof(int), cudaMemcpyDeviceToHost));
+        int room = int(allocated_pts) - n_vertices_undo;
+        int n_append = std::min(2 * h_n_skinny, room > 0 ? room : 0);
+        if (n_append > 0)
+        {
+            CHECK_CUDA(cudaMemcpy(tmp_vertices_undo_list, skinny_undo_vertices, n_append * sizeof(int), cudaMemcpyDeviceToDevice));
+            int first_skinny = n_vertices_undo;
+            n_vertices_undo += n_append;
+            rearrange_index_of_undo_vertices<<<(n_append + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this, first_skinny);
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
 
         CHECK_CUDA(cudaFree(n_intersect));
     }

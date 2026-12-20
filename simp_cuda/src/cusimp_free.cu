@@ -14,6 +14,14 @@ namespace cusimp_free
 {
     constexpr const int BLOCK_SIZE = 512;
     constexpr const float COST_RANGE = 10.0;
+    // Triangle quality floor for collapses (quality = 4*sqrt(3)*area / sum of
+    // squared edge lengths; a triangle whose smallest angle is 10 degrees
+    // scores about 0.2-0.3). A collapse is rejected when its worst new
+    // triangle is below min(QUALITY_FLOOR, worst triangle it replaces).
+#ifndef PAMO_QUALITY_FLOOR
+#define PAMO_QUALITY_FLOOR 0.2f
+#endif
+    constexpr const float QUALITY_FLOOR = PAMO_QUALITY_FLOOR;
 
     bool check_cuda_result(cudaError_t code, const char *file, int line)
     {
@@ -571,6 +579,7 @@ namespace cusimp_free
         // test if the triangle normal is flipped
         float Q_a = 0;
         int num_tri = 0;
+        float q_new_min = 1.0f, q_old_min = 1.0f;
         for (int i = sp.first_near_tris[edge.u]; i < sp.first_near_tris[edge.u + 1]; ++i)
         {
             Triangle<int> old_tri = sp.triangles[sp.near_tris[i]];
@@ -607,7 +616,10 @@ namespace cusimp_free
             }
 
             // compute the area of the new triangle
-            Q_a += 1.0f - triangle_quality(new_v0, new_v1, new_v2);
+            float q_new = triangle_quality(new_v0, new_v1, new_v2);
+            q_new_min = min(q_new_min, q_new);
+            q_old_min = min(q_old_min, triangle_quality(old_v0, old_v1, old_v2));
+            Q_a += 1.0f - q_new;
             num_tri++;
         }
 
@@ -647,10 +659,21 @@ namespace cusimp_free
             }
 
             // compute the area of the new triangle
-            Q_a += 1.0f - triangle_quality(new_v0, new_v1, new_v2);
+            float q_new = triangle_quality(new_v0, new_v1, new_v2);
+            q_new_min = min(q_new_min, q_new);
+            q_old_min = min(q_old_min, triangle_quality(old_v0, old_v1, old_v2));
+            Q_a += 1.0f - q_new;
             num_tri++;
         }
         
+        // Quality floor: the collapse must not make the worst triangle around
+        // it worse than both the floor and what was already there.
+        if (q_new_min < min(QUALITY_FLOOR, q_old_min))
+        {
+            sp.edge_cost[edge_index] = std::numeric_limits<uint32_t>::max();
+            return;
+        }
+
         // weight
         const float SKINNY_TRIANGLE_PENALTY = 5.0f;
         Q_a = SKINNY_TRIANGLE_PENALTY * Q_a;

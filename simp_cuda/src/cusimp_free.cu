@@ -467,8 +467,12 @@ namespace cusimp_free
             return;
         }
 
-        if (is_stuck)
-            return;
+        // Costs are always recomputed: the edge list is rebuilt (and the
+        // triangles shuffled) every call, so the cost buffer holds other
+        // edges' values from the previous call. Being stuck only changes
+        // which vertices are invalid (the undo list accumulates; see
+        // forward), and that is applied above.
+        (void)is_stuck;
 
         // check if the collapse is valid
         int dup_num = 0;

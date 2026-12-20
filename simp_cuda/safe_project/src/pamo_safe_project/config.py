@@ -66,7 +66,7 @@ class Stage3Config:
         self.hinge_stiffness = 1e-2
 
         # Distance (to target) energy parameters
-        self.mesh2gt_dist_stiffness = 1e3
+        self.mesh2gt_dist_stiffness = 3e2
         self.gt2mesh_dist_stiffness = 1e3
         
         # self.min_angle_thres = 1e-2  # in degree

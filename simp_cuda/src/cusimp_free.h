@@ -190,6 +190,7 @@ namespace cusimp_free
     int n_tris{};
     int n_edges{};
     int n_near_tris{};
+    unsigned initial_n_pts{};
 
     int n_invalid_vertices{}; // number of invalid vertices from iteration before
     int n_vertices_undo{};

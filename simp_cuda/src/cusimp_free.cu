@@ -17,11 +17,20 @@ namespace cusimp_free
     // Triangle quality floor for collapses (quality = 4*sqrt(3)*area / sum of
     // squared edge lengths; a triangle whose smallest angle is 10 degrees
     // scores about 0.2-0.3). A collapse is rejected when its worst new
-    // triangle is below min(QUALITY_FLOOR, worst triangle it replaces).
+    // triangle is below min(effective_quality_floor(threshold), worst triangle
+    // it replaces). The floor relaxes to zero as the cost threshold rises so
+    // that high-threshold passes can still reach the face target.
 #ifndef PAMO_QUALITY_FLOOR
 #define PAMO_QUALITY_FLOOR 0.2f
 #endif
     constexpr const float QUALITY_FLOOR = PAMO_QUALITY_FLOOR;
+    constexpr const float QUALITY_FLOOR_FULL_BELOW = 0.25f; // threshold <= 0.25: full 0.2
+    constexpr const float QUALITY_FLOOR_ZERO_AT = 4.0f;     // threshold >= 4.0: no floor
+    // R=256 remeshes have ~109k vertices, R=512 ~598k. The quality floor
+    // protects coarse R=256 runs; on the high-resolution R=512 remesh it
+    // makes simplification drift from the source (missing thin features), so
+    // the high-resolution path disables it.
+    constexpr const unsigned HIGH_RES_REMESH_MIN_PTS = 250000u;
 
     bool check_cuda_result(cudaError_t code, const char *file, int line)
     {
@@ -41,6 +50,15 @@ namespace cusimp_free
     inline __device__ __host__ T max(T a, T b) { return a > b ? a : b; }
     template <typename T>
     inline __device__ __host__ T clamp(T x, T a, T b) { return min(max(a, x), b); }
+
+    __device__ inline float effective_quality_floor(float threshold, unsigned initial_n_pts)
+    {
+        if (initial_n_pts >= HIGH_RES_REMESH_MIN_PTS)
+            return 0.0f;
+        float t = clamp((threshold - QUALITY_FLOOR_FULL_BELOW) /
+                        (QUALITY_FLOOR_ZERO_AT - QUALITY_FLOOR_FULL_BELOW), 0.0f, 1.0f);
+        return QUALITY_FLOOR * (1.0f - t);
+    }
 
     void CUSimp_Free::ensure_temp_storage_size(size_t size)
     {
@@ -315,6 +333,29 @@ namespace cusimp_free
         sp.near_tris[sp.first_near_tris[tri.k] + atomicAdd(&sp.near_offset[tri.k], 1)] = tri_index;
     }
 
+    // Sort each vertex's incident triangle list by triangle index. The atomic
+    // append order varies between runs; sorting makes quadric and cost sums
+    // reproducible (and thus the whole simplification deterministic).
+    __global__ void sort_near_tris_kernel(CUSimp_Free sp)
+    {
+        int pt_index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pt_index >= sp.n_pts)
+            return;
+        int first = sp.first_near_tris[pt_index];
+        int last = sp.first_near_tris[pt_index + 1];
+        for (int i = first + 1; i < last; ++i)
+        {
+            int x = sp.near_tris[i];
+            int j = i - 1;
+            while (j >= first && sp.near_tris[j] > x)
+            {
+                sp.near_tris[j + 1] = sp.near_tris[j];
+                --j;
+            }
+            sp.near_tris[j + 1] = x;
+        }
+    }
+
     __global__ void count_edge_kernel(CUSimp_Free sp)
     {
         int tri_index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -377,20 +418,6 @@ namespace cusimp_free
         sp.vert_Q[pt_index] = Kp;
     }
 
-    __device__ float triangle_area(Vertex<float> p0, Vertex<float> p1, Vertex<float> p2)
-    {
-        float a = (p0 - p1).norm();
-        float b = (p1 - p2).norm();
-        float c = (p2 - p0).norm();
-        float s = (a + b + c) / 2;
-        return sqrt(s * (s - a) * (s - b) * (s - c));
-    }
-
-    __device__ float edge_length(Vertex<float> p0, Vertex<float> p1)
-    {
-        return (p0 - p1).norm();
-    }
-
     // Quadric error v^T Q v of point p, in double.
     __device__ double quadric_error(Mat4x4<float> const &Q, double px, double py, double pz)
     {
@@ -402,36 +429,51 @@ namespace cusimp_free
     }
 
     // Position of the merged vertex when collapsing (v0, v1) with summed
-    // quadric Q (Garland-Heckbert). Solve A x = -b for the quadric optimum
-    // when A is well conditioned (|det A| >= QEM_COND_EPS * (trace A / 3)^3,
-    // a scale-invariant test that rejects the rank-1/rank-2 quadrics of flat
-    // panels and creases) and the optimum stays within QEM_MAX_OFFSET edge
-    // lengths of the midpoint. Otherwise take the cheapest of the two
-    // endpoints and the midpoint, which keeps vertices on planes and creases
-    // instead of cutting corners. The cost and collapse kernels call this
-    // with the same inputs, so they agree on the point.
+    // quadric Q (Garland-Heckbert). Solve (A + ridge I) x = -(b - ridge mid)
+    // with a small isotropic ridge relative to trace(A); this also handles
+    // the rank-deficient quadrics of flat panels and creases by projecting
+    // onto the fitted plane instead of falling back to the midpoint. Accept
+    // the solution when it stays within QEM_MAX_OFFSET edge lengths of the
+    // midpoint. Otherwise take the cheapest of the two endpoints and the
+    // midpoint, which keeps vertices on planes and creases instead of cutting
+    // corners. The cost and collapse kernels call this with the same inputs,
+    // so they agree on the point.
     __device__ Vertex<float> collapse_placement(Mat4x4<float> const &Q, Vertex<float> v0, Vertex<float> v1)
     {
-        const double QEM_COND_EPS = 1e-2;
-        const double QEM_MAX_OFFSET = 0.5;
+        const double QEM_RIDGE = 1e-2;   // relative to trace(A)
+        const double QEM_MAX_OFFSET = 0.5; // edge lengths from midpoint
         Vertex<float> mid = (v0 + v1) / 2;
         double a00 = Q.m00, a01 = Q.m01, a02 = Q.m02;
         double a11 = Q.m11, a12 = Q.m12, a22 = Q.m22;
         double b0 = Q.m03, b1 = Q.m13, b2 = Q.m23;
-        double c00 = a11 * a22 - a12 * a12;
-        double c01 = a02 * a12 - a01 * a22;
-        double c02 = a01 * a12 - a02 * a11;
-        double det = a00 * c00 + a01 * c01 + a02 * c02;
-        double mean = (a00 + a11 + a22) / 3.0;
-        if (mean > 0 && fabs(det) >= QEM_COND_EPS * mean * mean * mean)
+        double trace = a00 + a11 + a22;
+        bool solve = false;
+        double x = 0, y = 0, z = 0;
+        if (trace > 0)
         {
-            double c11 = a00 * a22 - a02 * a02;
-            double c12 = a01 * a02 - a00 * a12;
-            double c22 = a00 * a11 - a01 * a01;
-            double inv = 1.0 / det;
-            double x = -inv * (c00 * b0 + c01 * b1 + c02 * b2);
-            double y = -inv * (c01 * b0 + c11 * b1 + c12 * b2);
-            double z = -inv * (c02 * b0 + c12 * b1 + c22 * b2);
+            double ridge = QEM_RIDGE * trace;
+            double m00 = a00 + ridge, m11 = a11 + ridge, m22 = a22 + ridge;
+            double r0 = -(b0 - ridge * mid.x);
+            double r1 = -(b1 - ridge * mid.y);
+            double r2 = -(b2 - ridge * mid.z);
+            double rc00 = m11 * m22 - a12 * a12;
+            double rc01 = a02 * a12 - a01 * m22;
+            double rc02 = a01 * a12 - a02 * m11;
+            double rdet = m00 * rc00 + a01 * rc01 + a02 * rc02;
+            if (rdet != 0.0)
+            {
+                double c11 = m00 * m22 - a02 * a02;
+                double c12 = a01 * a02 - m00 * a12;
+                double c22 = m00 * m11 - a01 * a01;
+                double inv = 1.0 / rdet;
+                x = inv * (rc00 * r0 + rc01 * r1 + rc02 * r2);
+                y = inv * (rc01 * r0 + c11 * r1 + c12 * r2);
+                z = inv * (rc02 * r0 + c12 * r1 + c22 * r2);
+                solve = true;
+            }
+        }
+        if (solve)
+        {
             double dx = x - mid.x, dy = y - mid.y, dz = z - mid.z;
             double len = (v0 - v1).norm();
             double lim = QEM_MAX_OFFSET * len;
@@ -452,8 +494,12 @@ namespace cusimp_free
     // 1 for an equilateral triangle, 0 for a degenerate one.
     __device__ float triangle_quality(Vertex<float> p0, Vertex<float> p1, Vertex<float> p2)
     {
-        float l2 = pow(edge_length(p0, p1), 2) + pow(edge_length(p1, p2), 2) + pow(edge_length(p2, p0), 2);
-        return clamp(float(4.0f * sqrt(3.0f) * triangle_area(p0, p1, p2) / (l2 + 0.0000001f)), 0.0f, 1.0f);
+        Vertex<float> e1 = p1 - p0;
+        Vertex<float> e2 = p2 - p0;
+        Vertex<float> e3 = p2 - p1;
+        float l2 = e1.dot(e1) + e2.dot(e2) + e3.dot(e3);
+        float twice_area = e1.cross(e2).norm();
+        return clamp(2.0f * sqrt(3.0f) * twice_area / (l2 + 1e-12f), 0.0f, 1.0f);
     }
 
     __global__ void compute_edge_cost_kernel(CUSimp_Free sp, bool is_stuck)
@@ -604,9 +650,16 @@ namespace cusimp_free
                 new_v2 = v;
 
             Vertex<float> old_normal = (old_v1 - old_v0).cross(old_v2 - old_v0);
-            old_normal /= old_normal.norm();
             Vertex<float> new_normal = (new_v1 - new_v0).cross(new_v2 - new_v0);
-            new_normal /= new_normal.norm();
+            float old_len = old_normal.norm();
+            float new_len = new_normal.norm();
+            if (!(old_len > 0.0f) || !(new_len > 0.0f))
+            {
+                sp.edge_cost[edge_index] = std::numeric_limits<uint32_t>::max();
+                return;
+            }
+            old_normal /= old_len;
+            new_normal /= new_len;
 
             // if the normal is flipped, invalid collapse
             if (old_normal.dot(new_normal) < 0)
@@ -647,9 +700,16 @@ namespace cusimp_free
                 new_v2 = v;
 
             Vertex<float> old_normal = (old_v1 - old_v0).cross(old_v2 - old_v0);
-            old_normal /= old_normal.norm();
             Vertex<float> new_normal = (new_v1 - new_v0).cross(new_v2 - new_v0);
-            new_normal /= new_normal.norm();
+            float old_len = old_normal.norm();
+            float new_len = new_normal.norm();
+            if (!(old_len > 0.0f) || !(new_len > 0.0f))
+            {
+                sp.edge_cost[edge_index] = std::numeric_limits<uint32_t>::max();
+                return;
+            }
+            old_normal /= old_len;
+            new_normal /= new_len;
 
             // if the normal is flipped, invalid collapse
             if (old_normal.dot(new_normal) < 0)
@@ -668,7 +728,8 @@ namespace cusimp_free
         
         // Quality floor: the collapse must not make the worst triangle around
         // it worse than both the floor and what was already there.
-        if (q_new_min < min(QUALITY_FLOOR, q_old_min))
+        float quality_floor = effective_quality_floor(sp.tres, sp.initial_n_pts);
+        if (q_new_min < min(quality_floor, q_old_min))
         {
             sp.edge_cost[edge_index] = std::numeric_limits<uint32_t>::max();
             return;
@@ -874,8 +935,6 @@ namespace cusimp_free
             sp.points[edge.v].x = sp.original_points[edge.v].x;
             sp.points[edge.v].y = sp.original_points[edge.v].y;
             sp.points[edge.v].z = sp.original_points[edge.v].z;
-        sp.vert_Q[edge.u] = sp.original_vert_Q[edge.u];
-        sp.vert_Q[edge.v] = sp.original_vert_Q[edge.v];
             sp.vert_Q[edge.u] = sp.original_vert_Q[edge.u];
             sp.vert_Q[edge.v] = sp.original_vert_Q[edge.v];
 
@@ -974,6 +1033,9 @@ namespace cusimp_free
         sp.points[edge.v].y = sp.original_points[edge.v].y;
         sp.points[edge.v].z = sp.original_points[edge.v].z;
 
+        sp.vert_Q[edge.u] = sp.original_vert_Q[edge.u];
+        sp.vert_Q[edge.v] = sp.original_vert_Q[edge.v];
+
         int first = sp.first_near_tris[edge.u];
         int last = sp.first_near_tris[edge.u + 1];
         for (int i = first; i < last; ++i)
@@ -1045,6 +1107,8 @@ namespace cusimp_free
         int first_n_edges_undo_init_val = first_n_vertices_undo;
 
         // start simplifying
+        if (init)
+            initial_n_pts = unsigned(nPts);
         tres = threshold;
         edge_s = scale;
         collapse_t = uint32_t(clamp(threshold, float(0.0), COST_RANGE) / COST_RANGE * std::numeric_limits<uint32_t>::max());
@@ -1089,6 +1153,7 @@ namespace cusimp_free
         ensure_near_offset_storage_size(n_pts);
         CHECK_CUDA(cudaMemset(near_offset, 0, (n_pts + 1) * sizeof(int)));
         create_near_tris_kernel<<<(n_tris + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this);
+        sort_near_tris_kernel<<<(n_pts + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this);
 
         // get number of edge
         ensure_edge_count_storage_size(n_tris);
@@ -1185,7 +1250,7 @@ namespace cusimp_free
             cudaMemcpy(&h_n_edges_undo, n_edges_undo, sizeof(int), cudaMemcpyDeviceToHost);
             n_vertices_undo += 2 * h_n_edges_undo;
 
-            if(i == 5) break;
+            if(i == 32) break;
         }
 
         CHECK_CUDA(cudaMemcpy(pts_map, pts_occ, (n_pts + 1) * sizeof(int), cudaMemcpyDeviceToDevice));

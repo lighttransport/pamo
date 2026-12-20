@@ -106,6 +106,7 @@ class PaMO(nn.Module):
         
         self.target_faces = max(int(ratio * len(triangles)), min_verts)
         print("Target faces : {}".format(self.target_faces))
+        max_threshold = self.max_threshold
 
         # scale the input mesh
         tris, tris_min, tris_max, tris_mean = self.preprocess_mesh(points, triangles, self.band, self.margin)
@@ -123,6 +124,19 @@ class PaMO(nn.Module):
             verts, faces = self.remesh(tris, tris_min, tris_max, tris_mean)
             end_stage1 = time.time()
             print(f"Time for Remeshing: {end_stage1 - start_stage1} sec")
+            # High-resolution voxel remeshes can contain hundreds of tiny
+            # detached shells (unwelded source faces/voids). Collapsing them
+            # to a couple of degenerate faces wastes the face budget and
+            # blocks reaching the target, so keep only non-trivial components.
+            if verts.shape[0] >= 250000:
+                from .tidy import drop_small_components
+                v_np, f_np = drop_small_components(
+                    verts.detach().cpu().numpy(), faces.detach().cpu().numpy()
+                )
+                if len(f_np) != faces.shape[0]:
+                    print(f"Remesh component cleanup: {faces.shape[0]} -> {len(f_np)} faces")
+                    verts = torch.from_numpy(np.ascontiguousarray(v_np)).float().cuda()
+                    faces = torch.from_numpy(np.ascontiguousarray(f_np)).int().cuda()
         else:
             verts = points - torch.from_numpy(tris_mean).to(points.device)
             faces = triangles
@@ -166,12 +180,12 @@ class PaMO(nn.Module):
             if count >= 2:
                 is_stuck = 1
                 
-            if count == tolerance:
+            if count >= tolerance:
                 # No edge is under the cost threshold. Raise it so the
                 # cheapest remaining collapses can proceed, best first,
                 # instead of stopping above the target.
-                if threshold * 2 <= self.max_threshold:
-                    threshold *= 2
+                if threshold < max_threshold:
+                    threshold = min(threshold * 2.0, max_threshold)
                     count = 0
                     is_stuck = 0
                     continue
@@ -218,7 +232,9 @@ class PaMO(nn.Module):
                 system=self.system,  # if provided, reuse the same system to avoid memory allocation
                 config=self.config,  # if system is not provided, use this config to create a new system
             )
-            
+
+        from .tidy import tidy_mesh
+        verts, faces = tidy_mesh(np.asarray(verts), np.asarray(faces))
         return verts, faces
 
 

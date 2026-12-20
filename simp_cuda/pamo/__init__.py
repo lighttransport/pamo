@@ -44,11 +44,11 @@ class PaMO(nn.Module):
 
         class DSPFunction(Function):
             @staticmethod
-            def forward(ctx, points, triangles, vertices_undo, num_vertices_undo, scale, threshold, is_stuck, init):
-                verts, faces, verts_occ, verts_map, verts_undo = pamo.forward(points, triangles, vertices_undo, num_vertices_undo, scale, threshold, is_stuck, init)
+            def forward(ctx, points, triangles, vertices_undo, num_vertices_undo, scale, threshold, is_stuck, init, quadrics):
+                verts, faces, verts_occ, verts_map, verts_undo, quadrics = pamo.forward(points, triangles, vertices_undo, num_vertices_undo, scale, threshold, is_stuck, init, quadrics)
                 ctx.points = points
                 ctx.triangles = triangles
-                return verts, faces, verts_occ, verts_map, verts_undo
+                return verts, faces, verts_occ, verts_map, verts_undo, quadrics
 
         self.func = DSPFunction
         # vol2mesh params
@@ -58,6 +58,9 @@ class PaMO(nn.Module):
         self.band = 3 / self.R # 3
         self.margin = self.band * 2 + 1 #2
         self.target_faces = None
+        # Upper bound for the collapse cost threshold when simplification
+        # stalls (costs are clamped to COST_RANGE = 10 in cusimp_free.cu).
+        self.max_threshold = 8.0
 
     def tri_area(self, v0, v1, v2):
         cross_prod = torch.cross(v1 - v0, v2 - v0)
@@ -132,15 +135,18 @@ class PaMO(nn.Module):
         is_stuck = 0
         scale = max(max(verts[:,0].max()-verts[:,0].min(), verts[:,1].max()-verts[:,1].min()), verts[:,2].max()-verts[:,2].min())
         init = True
+        # Per-vertex quadrics, carried across iterations (empty: compute).
+        quadrics = torch.empty(0, dtype=torch.float32, device='cuda')
         for it in range(iter):
             num_faces_prev = faces.shape[0]
             # Simplify
-            verts, faces, verts_occ, verts_map, verts_undo = self.func.apply(verts, faces, verts_undo, n_verts_undo, scale, threshold, is_stuck, init)
+            verts, faces, verts_occ, verts_map, verts_undo, quadrics = self.func.apply(verts, faces, verts_undo, n_verts_undo, scale, threshold, is_stuck, init, quadrics)
             init = False
             n_verts_undo = verts_undo.shape[0]
             
             # set verts and faces after 1 step of simplification
             verts = verts[verts_occ.view(-1).bool()]
+            quadrics = quadrics[verts_occ.view(-1).bool()].contiguous()
             faces = faces[faces[:, 0] >= 0]
             faces[:,0] = verts_map[faces[:,0].long()].view(-1)
             faces[:,1] = verts_map[faces[:,1].long()].view(-1)
@@ -161,6 +167,14 @@ class PaMO(nn.Module):
                 is_stuck = 1
                 
             if count == tolerance:
+                # No edge is under the cost threshold. Raise it so the
+                # cheapest remaining collapses can proceed, best first,
+                # instead of stopping above the target.
+                if threshold * 2 <= self.max_threshold:
+                    threshold *= 2
+                    count = 0
+                    is_stuck = 0
+                    continue
                 print("Not enough edges available to be collapsed.")
                 break
         

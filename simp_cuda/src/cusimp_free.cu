@@ -172,8 +172,11 @@ namespace cusimp_free
             allocated_vert_Q = size_t(point_count + point_count / 5);
             // fprintf(stderr, "allocated_vert_Q %ld\n", allocated_vert_Q);
             CHECK_CUDA(cudaFree(vert_Q));
+            CHECK_CUDA(cudaFree(original_vert_Q));
             CHECK_CUDA(
                 cudaMalloc((void **)&vert_Q, (allocated_vert_Q + 1) * sizeof(Mat4x4<float>)));
+            CHECK_CUDA(
+                cudaMalloc((void **)&original_vert_Q, (allocated_vert_Q + 1) * sizeof(Mat4x4<float>)));
         }
     }
 
@@ -379,6 +382,71 @@ namespace cusimp_free
         return (p0 - p1).norm();
     }
 
+    // Quadric error v^T Q v of point p, in double.
+    __device__ double quadric_error(Mat4x4<float> const &Q, double px, double py, double pz)
+    {
+        double a = Q.m00 * px + Q.m10 * py + Q.m20 * pz + Q.m30;
+        double b = Q.m01 * px + Q.m11 * py + Q.m21 * pz + Q.m31;
+        double c = Q.m02 * px + Q.m12 * py + Q.m22 * pz + Q.m32;
+        double d = Q.m03 * px + Q.m13 * py + Q.m23 * pz + Q.m33;
+        return a * px + b * py + c * pz + d;
+    }
+
+    // Position of the merged vertex when collapsing (v0, v1) with summed
+    // quadric Q (Garland-Heckbert). Solve A x = -b for the quadric optimum
+    // when A is well conditioned (|det A| >= QEM_COND_EPS * (trace A / 3)^3,
+    // a scale-invariant test that rejects the rank-1/rank-2 quadrics of flat
+    // panels and creases) and the optimum stays within QEM_MAX_OFFSET edge
+    // lengths of the midpoint. Otherwise take the cheapest of the two
+    // endpoints and the midpoint, which keeps vertices on planes and creases
+    // instead of cutting corners. The cost and collapse kernels call this
+    // with the same inputs, so they agree on the point.
+    __device__ Vertex<float> collapse_placement(Mat4x4<float> const &Q, Vertex<float> v0, Vertex<float> v1)
+    {
+        const double QEM_COND_EPS = 1e-2;
+        const double QEM_MAX_OFFSET = 0.5;
+        Vertex<float> mid = (v0 + v1) / 2;
+        double a00 = Q.m00, a01 = Q.m01, a02 = Q.m02;
+        double a11 = Q.m11, a12 = Q.m12, a22 = Q.m22;
+        double b0 = Q.m03, b1 = Q.m13, b2 = Q.m23;
+        double c00 = a11 * a22 - a12 * a12;
+        double c01 = a02 * a12 - a01 * a22;
+        double c02 = a01 * a12 - a02 * a11;
+        double det = a00 * c00 + a01 * c01 + a02 * c02;
+        double mean = (a00 + a11 + a22) / 3.0;
+        if (mean > 0 && fabs(det) >= QEM_COND_EPS * mean * mean * mean)
+        {
+            double c11 = a00 * a22 - a02 * a02;
+            double c12 = a01 * a02 - a00 * a12;
+            double c22 = a00 * a11 - a01 * a01;
+            double inv = 1.0 / det;
+            double x = -inv * (c00 * b0 + c01 * b1 + c02 * b2);
+            double y = -inv * (c01 * b0 + c11 * b1 + c12 * b2);
+            double z = -inv * (c02 * b0 + c12 * b1 + c22 * b2);
+            double dx = x - mid.x, dy = y - mid.y, dz = z - mid.z;
+            double len = (v0 - v1).norm();
+            double lim = QEM_MAX_OFFSET * len;
+            if (isfinite(x) && isfinite(y) && isfinite(z) && dx * dx + dy * dy + dz * dz <= lim * lim)
+                return {float(x), float(y), float(z)};
+        }
+        double e_mid = quadric_error(Q, mid.x, mid.y, mid.z);
+        double e0 = quadric_error(Q, v0.x, v0.y, v0.z);
+        double e1 = quadric_error(Q, v1.x, v1.y, v1.z);
+        if (e0 < e_mid && e0 <= e1)
+            return v0;
+        if (e1 < e_mid)
+            return v1;
+        return mid;
+    }
+
+    // Triangle shape quality 4*sqrt(3)*area / (sum of squared edge lengths):
+    // 1 for an equilateral triangle, 0 for a degenerate one.
+    __device__ float triangle_quality(Vertex<float> p0, Vertex<float> p1, Vertex<float> p2)
+    {
+        float l2 = pow(edge_length(p0, p1), 2) + pow(edge_length(p1, p2), 2) + pow(edge_length(p2, p0), 2);
+        return clamp(float(4.0f * sqrt(3.0f) * triangle_area(p0, p1, p2) / (l2 + 0.0000001f)), 0.0f, 1.0f);
+    }
+
     __global__ void compute_edge_cost_kernel(CUSimp_Free sp, bool is_stuck)
     {
         int edge_index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -439,8 +507,11 @@ namespace cusimp_free
         }
         if (dup_num != 2)
         {
+            // Link condition fails (or a boundary edge): never collapse. The
+            // cost buffer is reused across calls with a rebuilt edge list, so
+            // leaving it unwritten would keep another edge's stale cost.
+            sp.edge_cost[edge_index] = std::numeric_limits<uint32_t>::max();
             return;
-            printf("dup_num %d\n", dup_num);
         }
 
         // compute near edge length
@@ -488,7 +559,8 @@ namespace cusimp_free
         // compute edge length
         edge_len = edge_len + (v0 - v1).norm() / sp.edge_s * sp.tres;
 
-        Vertex<float> v = (v0 + v1) / 2;
+        Mat4x4<float> Q = sp.vert_Q[edge.u] + sp.vert_Q[edge.v];
+        Vertex<float> v = collapse_placement(Q, v0, v1);
 
         // compute skinny triangle cost Q_a
         // test if the triangle normal is flipped
@@ -530,7 +602,7 @@ namespace cusimp_free
             }
 
             // compute the area of the new triangle
-            Q_a += 1.0f - clamp(float(4.0f * sqrt(3.0f) * triangle_area(new_v0, new_v1, new_v2) / pow(edge_length(new_v0, new_v1), 2) + pow(edge_length(new_v1, new_v2), 2) + pow(edge_length(new_v2, new_v0), 2) + 0.0000001f), 0.0f, 1.0f);
+            Q_a += 1.0f - triangle_quality(new_v0, new_v1, new_v2);
             num_tri++;
         }
 
@@ -570,7 +642,7 @@ namespace cusimp_free
             }
 
             // compute the area of the new triangle
-            Q_a += 1.0f - clamp(float(4.0f * sqrt(3.0f) * triangle_area(new_v0, new_v1, new_v2) / pow(edge_length(new_v0, new_v1), 2) + pow(edge_length(new_v1, new_v2), 2) + pow(edge_length(new_v2, new_v0), 2) + 0.0000001f), 0.0f, 1.0f);
+            Q_a += 1.0f - triangle_quality(new_v0, new_v1, new_v2);
             num_tri++;
         }
         
@@ -578,10 +650,18 @@ namespace cusimp_free
         const float SKINNY_TRIANGLE_PENALTY = 5.0f;
         Q_a = SKINNY_TRIANGLE_PENALTY * Q_a;
 
-        Mat4x4<float> Q = sp.vert_Q[edge.u] + sp.vert_Q[edge.v];
         Vec4<float> v4 = {v.x, v.y, v.z, 1};
         float cost = Q.vTMv(v4) / (sp.edge_s * sp.edge_s);
-        sp.edge_cost[edge_index] = uint32_t(clamp(cost + edge_len + Q_a / num_tri * sp.tres, 0.0f, COST_RANGE) / COST_RANGE * std::numeric_limits<uint32_t>::max());
+        // The quadric and edge-length terms decide whether an edge may
+        // collapse (total <= threshold). The skinny-triangle term only ranks
+        // edges that pass: it is capped at the threshold so that it cannot
+        // block a collapse on its own (with its weight of 5 it would demand
+        // an average post-collapse triangle quality above 0.8).
+        float geometric = cost + edge_len;
+        float total = geometric + Q_a / num_tri * sp.tres;
+        if (geometric <= sp.tres)
+            total = min(total, sp.tres);
+        sp.edge_cost[edge_index] = uint32_t(clamp(total, 0.0f, COST_RANGE) / COST_RANGE * std::numeric_limits<uint32_t>::max());
     }
 
     __global__ void propagate_edge_cost_kernel(CUSimp_Free sp)
@@ -684,8 +764,10 @@ namespace cusimp_free
         int pos = atomicAdd(sp.n_collapsed, 1);
         sp.collapsed_edge_idx[pos] = edge_index;
 
-        Vertex<float> v = (v0 + v1) / 2;
+        Mat4x4<float> Q = sp.vert_Q[edge.u] + sp.vert_Q[edge.v];
+        Vertex<float> v = collapse_placement(Q, v0, v1);
         sp.points[edge.u] = v;
+        sp.vert_Q[edge.u] = Q;
         sp.points[edge.v] = {0, 0, 0};
         sp.pts_occ[edge.v] = 0;
         first = sp.first_near_tris[edge.u];
@@ -751,6 +833,10 @@ namespace cusimp_free
             sp.points[edge.v].x = sp.original_points[edge.v].x;
             sp.points[edge.v].y = sp.original_points[edge.v].y;
             sp.points[edge.v].z = sp.original_points[edge.v].z;
+        sp.vert_Q[edge.u] = sp.original_vert_Q[edge.u];
+        sp.vert_Q[edge.v] = sp.original_vert_Q[edge.v];
+            sp.vert_Q[edge.u] = sp.original_vert_Q[edge.u];
+            sp.vert_Q[edge.v] = sp.original_vert_Q[edge.v];
 
 
             int first = sp.first_near_tris[edge.u];
@@ -888,7 +974,7 @@ namespace cusimp_free
         sp.vertices_invalid_table[idx_invalid] = true;
     }
 
-    __host__ void CUSimp_Free::forward(Vertex<float> *pts, Triangle<int> *tris, int *verts_undo, int n_verts_undo, int nPts, int nTris, float scale, float threshold, bool is_stuck, bool init)
+    __host__ void CUSimp_Free::forward(Vertex<float> *pts, Triangle<int> *tris, int *verts_undo, int n_verts_undo, int nPts, int nTris, float scale, float threshold, bool is_stuck, bool init, const Mat4x4<float> *q_in)
     {
         float epsilon = 1e-3;
         // processing input vertex map
@@ -978,8 +1064,19 @@ namespace cusimp_free
         create_edge_kernel<<<(n_tris + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this);
 
         // compute cost for each edges
+        // Quadrics persist across iterations (summed on collapse) so they keep
+        // measuring distance to the remeshed surface rather than to the
+        // current, already simplified one-ring.
         ensure_vert_Q_storage_size(n_pts);
-        compute_vert_Q_kernel<<<(n_pts + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this);
+        if (q_in)
+        {
+            CHECK_CUDA(cudaMemcpy(vert_Q, q_in, n_pts * sizeof(Mat4x4<float>), cudaMemcpyDeviceToDevice));
+        }
+        else
+        {
+            compute_vert_Q_kernel<<<(n_pts + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this);
+        }
+        CHECK_CUDA(cudaMemcpy(original_vert_Q, vert_Q, n_pts * sizeof(Mat4x4<float>), cudaMemcpyDeviceToDevice));
 
         ensure_edge_cost_storage_size(n_edges);
         compute_edge_cost_kernel<<<(n_edges + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this, is_stuck);
@@ -992,6 +1089,12 @@ namespace cusimp_free
         propagate_edge_cost_kernel<<<(n_edges + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(*this);
 
         // collapsed edge
+        // These buffers are reallocated every call; free the previous ones.
+        CHECK_CUDA(cudaFree(n_collapsed));
+        CHECK_CUDA(cudaFree(collapsed_edge_idx));
+        CHECK_CUDA(cudaFree(n_edges_undo));
+        CHECK_CUDA(cudaFree(edges_undo));
+        n_collapsed = nullptr; collapsed_edge_idx = nullptr; n_edges_undo = nullptr; edges_undo = nullptr;
         CHECK_CUDA(cudaMalloc((void **)&n_collapsed, sizeof(int)));
         CHECK_CUDA(cudaMemset(n_collapsed, 0, sizeof(int)));
         CHECK_CUDA(cudaMalloc((void **)&collapsed_edge_idx, n_edges * sizeof(int)));

@@ -28,6 +28,7 @@ public:
       cudaFree(pamo.first_edge);
       cudaFree(pamo.edges);
       cudaFree(pamo.vert_Q);
+      cudaFree(pamo.original_vert_Q);
       cudaFree(pamo.edge_cost);
       cudaFree(pamo.tri_min_cost);
       cudaFree(pamo.points);
@@ -49,7 +50,9 @@ public:
     }
 
     //std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(torch::Tensor points, torch::Tensor triangles, int iter, float scale, float epsilon, float threshold)
-    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(torch::Tensor points, torch::Tensor triangles, torch::Tensor verts_undo, int n_verts_undo, float scale, float threshold, bool is_stuck, bool init)
+    // vert_q: (n_pts, 16) float quadrics from the previous call, or an empty
+    // tensor to compute them. Returns the merged quadrics as a sixth output.
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> forward(torch::Tensor points, torch::Tensor triangles, torch::Tensor verts_undo, int n_verts_undo, float scale, float threshold, bool is_stuck, bool init, torch::Tensor vert_q)
     {      
       CHECK_INPUT(points);
       CHECK_INPUT(triangles);
@@ -69,7 +72,8 @@ public:
             reinterpret_cast<Triangle<int> *>(triangles.data_ptr<int>()),
             reinterpret_cast<int *>(verts_undo.data_ptr<int>()),
             n_verts_undo,
-            nPts, nTris, scale, threshold, is_stuck, init);
+            nPts, nTris, scale, threshold, is_stuck, init,
+            vert_q.numel() ? reinterpret_cast<Mat4x4<float> *>(vert_q.data_ptr<float>()) : nullptr);
       
       auto verts =
           torch::from_blob(
@@ -99,7 +103,13 @@ public:
               torch::TensorOptions().device(torch::kCUDA).dtype(indexType))
               .clone();
 
-      return {verts, tris, verts_occ, verts_map, vertices_undo};
+      auto quadrics =
+          torch::from_blob(
+              pamo.vert_Q, torch::IntArrayRef{pamo.n_pts, 16},
+              torch::TensorOptions().device(torch::kCUDA).dtype(scalarType))
+              .clone();
+
+      return {verts, tris, verts_occ, verts_map, vertices_undo, quadrics};
     }
   }; 
 
@@ -190,7 +200,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
   pybind11::class_<cusimp_free::CUDSP_Free>(m, "CUDSP_Free")
       .def(py::init<>())
-      .def("forward", pybind11::overload_cast<torch::Tensor, torch::Tensor, torch::Tensor, int, float, float, bool, bool>(&cusimp_free::CUDSP_Free::forward));
+      .def("forward", pybind11::overload_cast<torch::Tensor, torch::Tensor, torch::Tensor, int, float, float, bool, bool, torch::Tensor>(&cusimp_free::CUDSP_Free::forward));
       
   pybind11::class_<cusimp::CUDSP>(m, "CUDSP")
       .def(py::init<>())

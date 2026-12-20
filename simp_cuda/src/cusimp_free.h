@@ -217,6 +217,7 @@ namespace cusimp_free
     // cost list
     size_t allocated_vert_Q{};
     Mat4x4<float> *__restrict__ vert_Q{};   // Q matrix for each vertex
+    Mat4x4<float> *__restrict__ original_vert_Q{}; // restore buffer for undo
     size_t allocated_edge_cost{};
     uint32_t *__restrict__ edge_cost{};     // cost for each edge
     size_t allocated_tri_min_cost{};
@@ -276,7 +277,10 @@ namespace cusimp_free
     __host__ void ensure_tri_min_cost_storage_size(size_t n_tris);
 
     // triangles must start from 0
-    __host__ void forward(Vertex<float> *pts, Triangle<int> *tris, int* verts_undo, int n_verts_undo, int nPts, int nTris, float scale, float threshold, bool is_stuck, bool init);
+    // q_in: per-vertex quadrics carried over from the previous iteration
+    // (device pointer, n_pts entries), or nullptr to compute them from the
+    // current triangles. After the call vert_Q holds the merged quadrics.
+    __host__ void forward(Vertex<float> *pts, Triangle<int> *tris, int* verts_undo, int n_verts_undo, int nPts, int nTris, float scale, float threshold, bool is_stuck, bool init, const Mat4x4<float> *q_in);
   };
 }
 
